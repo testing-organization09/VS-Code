@@ -246,6 +246,8 @@ export interface ICurrentPartialCommand {
 	 */
 	isInvalid?: boolean;
 
+	id: string;
+
 	getPromptRowCount(): number;
 	getCommandRowCount(): number;
 }

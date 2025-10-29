@@ -21,7 +21,7 @@ import { localize } from '../../../../../../nls.js';
 import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
 import { IInstantiationService, type ServicesAccessor } from '../../../../../../platform/instantiation/common/instantiation.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../../../platform/storage/common/storage.js';
-import { TerminalCapability } from '../../../../../../platform/terminal/common/capabilities/capabilities.js';
+import { TerminalCapability, type ICommandDetectionCapability } from '../../../../../../platform/terminal/common/capabilities/capabilities.js';
 import { ITerminalLogService, ITerminalProfile } from '../../../../../../platform/terminal/common/terminal.js';
 import { IRemoteAgentService } from '../../../../../services/remote/common/remoteAgentService.js';
 import { TerminalToolConfirmationStorageKeys } from '../../../../chat/browser/chatContentParts/toolInvocationParts/chatTerminalToolConfirmationSubPart.js';
@@ -544,6 +544,8 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 			throw new Error('Instance was disposed before xterm.js was ready');
 		}
 
+		const commandDetection = toolTerminal.instance.capabilities.get(TerminalCapability.CommandDetection);
+
 		let inputUserChars = 0;
 		let inputUserSigint = false;
 		store.add(xterm.raw.onData(data => {
@@ -564,6 +566,7 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 				outputMonitor = store.add(this._instantiationService.createInstance(OutputMonitor, execution, undefined, invocation.context!, token, command));
 				await Event.toPromise(outputMonitor.onDidFinishCommand);
 				const pollingResult = outputMonitor.pollingResult;
+				this._setTerminalCommandIdentity(toolSpecificData, toolTerminal.instance, commandDetection);
 
 				if (token.isCancellationRequested) {
 					throw new CancellationError();
@@ -599,6 +602,7 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 				error = e instanceof CancellationError ? 'canceled' : 'unexpectedException';
 				throw e;
 			} finally {
+				this._setTerminalCommandIdentity(toolSpecificData, toolTerminal.instance, commandDetection);
 				store.dispose();
 				this._logService.debug(`RunInTerminalTool: Finished polling \`${pollingResult?.output.length}\` lines of output in \`${pollingResult?.pollDurationMs}\``);
 				const timingExecuteMs = Date.now() - timingStart;
@@ -635,7 +639,7 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 			let exitCode: number | undefined;
 			try {
 				let strategy: ITerminalExecuteStrategy;
-				const commandDetection = toolTerminal.instance.capabilities.get(TerminalCapability.CommandDetection);
+				this._setTerminalCommandIdentity(toolSpecificData, toolTerminal.instance, commandDetection, commandDetection?.currentCommand?.id);
 				switch (toolTerminal.shellIntegrationQuality) {
 					case ShellIntegrationQuality.None: {
 						strategy = this._instantiationService.createInstance(NoneExecuteStrategy, toolTerminal.instance, () => toolTerminal.receivedUserInput ?? false);
@@ -658,6 +662,7 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 					}
 				}));
 				const executeResult = await strategy.execute(command, token);
+				this._setTerminalCommandIdentity(toolSpecificData, toolTerminal.instance, commandDetection);
 				// Reset user input state after command execution completes
 				toolTerminal.receivedUserInput = false;
 				if (token.isCancellationRequested) {
@@ -684,6 +689,7 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 				error = e instanceof CancellationError ? 'canceled' : 'unexpectedException';
 				throw e;
 			} finally {
+				this._setTerminalCommandIdentity(toolSpecificData, toolTerminal.instance, commandDetection);
 				store.dispose();
 				const timingExecuteMs = Date.now() - timingStart;
 				this._telemetry.logInvoke(toolTerminal.instance, {
@@ -731,6 +737,48 @@ export class RunInTerminalTool extends Disposable implements IToolImpl {
 					value: resultText.join(''),
 				}]
 			};
+		}
+	}
+
+	/**
+	 * Enables persistence of terminal command across sessions.
+	 *
+	 * - `terminalCommandUri` stores the command id. When command detection replays with the same id we can look it up directly.
+	 * - `terminalCommandIndex` captures the position within the command history. On reload, the command ID is regenerated, but the
+	 *   command reappears at the same index, so this acts as a fallback identifier.
+	 */
+	private _setTerminalCommandIdentity(toolSpecificData: IChatTerminalToolInvocationData, instance: ITerminalInstance, commandDetection: ICommandDetectionCapability | undefined, explicitCommandId?: string | undefined): void {
+		if (!commandDetection) {
+			return;
+		}
+
+		const commands = commandDetection.commands;
+		if (!commands || commands.length === 0) {
+			return;
+		}
+
+		let resolvedCommand = explicitCommandId ? commands.find(c => c.id === explicitCommandId) : undefined;
+		let resolvedIndex: number | undefined;
+		if (resolvedCommand) {
+			resolvedIndex = commands.indexOf(resolvedCommand);
+		}
+		if (!resolvedCommand) {
+			resolvedCommand = commands.at(-1);
+			resolvedIndex = commands.length - 1;
+		}
+		if (!resolvedCommand || resolvedIndex === undefined || resolvedIndex < 0) {
+			return;
+		}
+
+		if (!toolSpecificData.terminalCommandUri && resolvedCommand.id) {
+			const params = new URLSearchParams(instance.resource.query);
+			params.set('command', resolvedCommand.id);
+			const commandUri = instance.resource.with({ query: params.toString() || undefined });
+			toolSpecificData.terminalCommandUri = commandUri.toJSON();
+		}
+
+		if (toolSpecificData.terminalCommandIndex === undefined) {
+			toolSpecificData.terminalCommandIndex = resolvedIndex;
 		}
 	}
 
